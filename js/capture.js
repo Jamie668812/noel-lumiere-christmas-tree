@@ -1,21 +1,14 @@
 /**
- * 把当前画面导出成一张可以直接发出去的图片。
- *
- * 用户把自己的照片挂上树之后，最自然的下一步就是截图分享 —— 与其让他们
- * 用系统截图拍到一堆按钮，不如直接给一张干净的、带标题的成品图。
+ * 纪念导出模块：
+ *  1. 高清 PNG 海报导出（主题联动配色 + 可自定义祝福标题）
+ *  2. 浏览器内一键录制 10s 分享短片（captureStream + MediaRecorder）
  */
+import { STATE } from './config.js';
+import { getTheme } from './themes.js';
 import { composer, renderer } from './scene.js';
 
-const TITLE = 'Merry Christmas';
-const WATERMARK = 'github.com/Timo8848/gesture-Christmas_tree-3d_with_photo';
-
-/**
- * @returns {Promise<boolean>} 是否成功触发保存
- */
-export async function saveImage() {
+export async function saveImage(customTitle = 'Merry Christmas', customSubtitle = 'WINTER MEMORIES · 2026') {
     const gl = renderer.domElement;
-
-    // WebGL 默认会在合成后清空绘制缓冲，所以必须在同一个任务里先重绘再取像素
     composer.render();
 
     const canvas = document.createElement('canvas');
@@ -24,24 +17,108 @@ export async function saveImage() {
     const ctx = canvas.getContext('2d');
 
     ctx.drawImage(gl, 0, 0);
-    drawTitle(ctx, canvas.width, canvas.height);
+    drawPosterTypography(ctx, canvas.width, canvas.height, customTitle, customSubtitle);
 
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
     if (!blob) return false;
 
-    const url = URL.createObjectURL(blob);
     const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    const filename = `christmas-tree-${stamp}.png`;
+    return triggerBlobDownload(blob, `christmas-tree-${STATE.theme}-${stamp}.png`);
+}
 
-    // 不能用 `'download' in link` 做特性检测 —— 这个属性在所有浏览器上都存在，
-    // 包括那些会直接忽略它的 iOS Safari，所以分支永远走不到 else。
-    // 只能认平台：iOS 上直接开新标签，让用户长按保存。
+function drawPosterTypography(ctx, width, height, title, subtitle) {
+    const scale = width / 1600;
+    const theme = getTheme(STATE.theme);
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.shadowColor = theme.poster.glow;
+    ctx.shadowBlur = 36 * scale;
+
+    const size = Math.round(54 * scale);
+    ctx.font = `400 ${size}px Cinzel, "Times New Roman", serif`;
+    if ('letterSpacing' in ctx) {
+        ctx.letterSpacing = `${Math.round(6 * scale)}px`;
+    }
+
+    const gradient = ctx.createLinearGradient(0, 56 * scale, 0, 56 * scale + size);
+    gradient.addColorStop(0, theme.poster.titleTop);
+    gradient.addColorStop(1, theme.poster.titleBottom);
+    ctx.fillStyle = gradient;
+    ctx.fillText(title || 'Merry Christmas', width / 2, (62 + 52) * scale);
+
+    ctx.shadowBlur = 0;
+    if ('letterSpacing' in ctx) {
+        ctx.letterSpacing = `${Math.round(3 * scale)}px`;
+    }
+    ctx.font = `500 ${Math.round(15 * scale)}px ui-monospace, Menlo, monospace`;
+    ctx.fillStyle = theme.poster.subtitle;
+    ctx.fillText(subtitle || 'WINTER MEMORIES · 2026', width / 2, height - 34 * scale);
+    ctx.restore();
+}
+
+export function recordShareClip({ durationMs = 10000, onProgress, onStart, onFinish } = {}) {
+    if (typeof MediaRecorder === 'undefined' || !renderer?.domElement?.captureStream) {
+        return Promise.reject(new Error('当前浏览器不支持 MediaRecorder 画布录屏'));
+    }
+
+    const stream = renderer.domElement.captureStream(60);
+    const candidates = [
+        'video/mp4;codecs=avc1',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+    ];
+    const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+    const recorder = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        videoBitsPerSecond: 10_000_000,
+    });
+
+    const chunks = [];
+    recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    return new Promise((resolve, reject) => {
+        const startTime = performance.now();
+        let timer = 0;
+
+        recorder.onerror = (err) => {
+            clearInterval(timer);
+            onFinish?.(false);
+            reject(err);
+        };
+
+        recorder.onstop = () => {
+            clearInterval(timer);
+            stream.getTracks().forEach((t) => t.stop());
+            const type = recorder.mimeType || 'video/webm';
+            const ext = type.includes('mp4') ? 'mp4' : 'webm';
+            const blob = new Blob(chunks, { type });
+            const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+            const ok = triggerBlobDownload(blob, `christmas-tree-${STATE.theme}-${stamp}.${ext}`);
+            onFinish?.(ok);
+            resolve(ok);
+        };
+
+        onStart?.();
+        recorder.start(250);
+
+        timer = setInterval(() => {
+            const pct = Math.min(1, (performance.now() - startTime) / durationMs);
+            onProgress?.(pct);
+            if (pct >= 1 && recorder.state === 'recording') {
+                recorder.stop();
+            }
+        }, 80);
+    });
+}
+
+function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
     const opened = isIOS() ? window.open(url, '_blank') : clickDownload(url, filename);
-
-    // 给浏览器一点时间读完 blob 再释放
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-
-    // 弹窗被拦截时如实返回 false，不然界面会显示「已保存」但其实什么也没发生
+    setTimeout(() => URL.revokeObjectURL(url), 12000);
     return Boolean(opened);
 }
 
@@ -54,32 +131,6 @@ function clickDownload(url, filename) {
 }
 
 function isIOS() {
-    // iPadOS 13 起 userAgent 伪装成 Mac，得靠触摸点数量再确认一次
     const ua = navigator.userAgent;
     return /iPad|iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-}
-
-function drawTitle(ctx, width, height) {
-    const scale = width / 1600;
-
-    ctx.textAlign = 'center';
-    ctx.shadowColor = 'rgba(252, 238, 167, 0.5)';
-    ctx.shadowBlur = 40 * scale;
-
-    const size = Math.round(52 * scale);
-    ctx.font = `400 ${size}px Cinzel, "Times New Roman", serif`;
-    ctx.letterSpacing = `${Math.round(6 * scale)}px`;
-
-    const gradient = ctx.createLinearGradient(0, 60 * scale, 0, 60 * scale + size);
-    gradient.addColorStop(0, '#ffffff');
-    gradient.addColorStop(1, '#eebb66');
-    ctx.fillStyle = gradient;
-    ctx.fillText(TITLE, width / 2, (60 + 52) * scale);
-
-    ctx.shadowBlur = 0;
-    ctx.letterSpacing = '0px';
-    ctx.font = `400 ${Math.round(14 * scale)}px ui-monospace, Menlo, monospace`;
-    ctx.fillStyle = 'rgba(212, 175, 55, 0.35)';
-    ctx.textAlign = 'right';
-    ctx.fillText(WATERMARK, width - 28 * scale, height - 24 * scale);
 }

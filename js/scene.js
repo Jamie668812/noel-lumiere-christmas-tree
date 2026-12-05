@@ -1,52 +1,93 @@
 /**
- * Three.js 场景搭建：渲染器、相机、灯光、环境贴图、Bloom 后期、鼠标轨道控制。
- *
- * 这里导出的 scene / camera / mainGroup 等是 ES Module 的 live binding，
- * 其他模块 import 后拿到的始终是 initScene() 赋值之后的实例。
+ * Three.js 电影级渲染管线：
+ * ACESFilmicToneMapping + 38° 镜头 + 三点色温布光 + 克制分层 Bloom + OutputPass。
  */
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 import { CONFIG, STATE } from './config.js';
+import { applyBlendedThemeToScene, getTheme } from './themes.js';
 
 export let scene;
 export let camera;
 export let renderer;
 export let composer;
 export let controls;
-/** 整棵树（装饰物 + 金尘 + 照片）都挂在这个 group 上，方便整体旋转。 */
 export let mainGroup;
+export let bloomPass;
 
-export const clock = new THREE.Clock();
+export const sceneLights = {};
+export const themeMaterials = {};
+
+const VignetteShader = {
+    uniforms: {
+        tDiffuse: { value: null },
+        offset: { value: 1.05 },
+        darkness: { value: 1.15 },
+    },
+    vertexShader: `
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    `,
+    fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float offset;
+        uniform float darkness;
+        varying vec2 vUv;
+        void main() {
+            vec4 texel = texture2D(tDiffuse, vUv);
+            vec2 uv = (vUv - vec2(0.5)) * vec2(offset);
+            float vig = clamp(1.0 - dot(uv, uv) * (darkness - 1.0) * 1.4, 0.42, 1.0);
+            gl_FragColor = vec4(texel.rgb * vig, texel.a);
+        }
+    `,
+};
 
 export function initScene() {
     const container = document.getElementById('canvas-container');
+    const theme = getTheme(STATE.theme);
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(CONFIG.colors.bg);
-    scene.fog = new THREE.FogExp2(CONFIG.colors.fog, 0.015);
+    scene.background = new THREE.Color(theme.bg);
+    scene.fog = new THREE.FogExp2(theme.fog, theme.fogDensity);
 
-    camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 1000);
-    camera.position.set(0, 2, CONFIG.camera.z);
+    camera = new THREE.PerspectiveCamera(
+        CONFIG.camera.fov,
+        window.innerWidth / window.innerHeight,
+        0.1,
+        1000
+    );
+    camera.position.set(0, 2.5, CONFIG.camera.z);
 
-    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+    renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        alpha: false,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: false,
+    });
     renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, CONFIG.render.pixelRatio));
-    renderer.toneMapping = THREE.ReinhardToneMapping;
-    renderer.toneMappingExposure = 2.2;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, CONFIG.render.pixelRatio));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
     mainGroup = new THREE.Group();
     scene.add(mainGroup);
 
     setupEnvironment();
-    setupLights();
+    setupLights(theme);
     setupControls();
-    setupPostProcessing();
+    setupPostProcessing(theme);
 
     window.addEventListener('resize', onResize);
 }
@@ -57,33 +98,39 @@ function setupEnvironment() {
     pmrem.dispose();
 }
 
-function setupLights() {
-    scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+function setupLights(theme) {
+    const L = theme.lights;
 
-    const innerLight = new THREE.PointLight(0xffaa00, 2, 20);
-    innerLight.position.set(0, 5, 0);
-    mainGroup.add(innerLight);
+    const hemi = new THREE.HemisphereLight(L.hemiSky, L.hemiGround, L.hemiIntensity);
+    scene.add(hemi);
+    sceneLights.hemi = hemi;
 
-    const spotGold = new THREE.SpotLight(0xffcc66, 1200);
-    spotGold.position.set(30, 40, 40);
-    spotGold.angle = 0.5;
-    spotGold.penumbra = 0.5;
-    scene.add(spotGold);
+    const inner = new THREE.PointLight(L.innerColor, L.innerIntensity, 28, 1.4);
+    inner.position.set(0, 2, 0);
+    inner.baseIntensity = L.innerIntensity;
+    mainGroup.add(inner);
+    sceneLights.inner = inner;
 
-    // 蓝色背光，营造月光感
-    const spotBlue = new THREE.SpotLight(0x6688ff, 800);
-    spotBlue.position.set(-30, 20, -30);
-    scene.add(spotBlue);
+    const key = new THREE.SpotLight(L.keyColor, L.keyIntensity);
+    key.position.set(28, 38, 40);
+    key.angle = 0.52;
+    key.penumbra = 0.62;
+    scene.add(key);
+    sceneLights.key = key;
 
-    const fill = new THREE.DirectionalLight(0xffeebb, 0.8);
-    fill.position.set(0, 0, 50);
+    const rim = new THREE.SpotLight(L.rimColor, L.rimIntensity);
+    rim.position.set(-30, 24, -32);
+    rim.angle = 0.55;
+    rim.penumbra = 0.68;
+    scene.add(rim);
+    sceneLights.rim = rim;
+
+    const fill = new THREE.DirectionalLight(L.fillColor, L.fillIntensity);
+    fill.position.set(0, 6, 48);
     scene.add(fill);
+    sceneLights.fill = fill;
 }
 
-/**
- * 鼠标 / 触摸控制。
- * 之前的版本 import 了 OrbitControls 却从未实例化，所以没有摄像头时整个项目是不能交互的。
- */
 function setupControls() {
     controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -91,35 +138,76 @@ function setupControls() {
     controls.enablePan = false;
     controls.minDistance = CONFIG.camera.minDistance;
     controls.maxDistance = CONFIG.camera.maxDistance;
-    controls.target.set(0, 2, 0);
+    controls.target.set(0, CONFIG.camera.targetY, 0);
 
-    // 用户拖拽时暂停树的自转，松手后恢复，避免两种旋转叠加导致晕眩。
-    controls.addEventListener('start', () => { STATE.userControllingCamera = true; });
-    controls.addEventListener('end', () => { STATE.userControllingCamera = false; });
+    controls.addEventListener('start', () => {
+        STATE.userControllingCamera = true;
+        if (STATE.tourMode) STATE.tourMode = false;
+    });
+    controls.addEventListener('end', () => {
+        STATE.userControllingCamera = false;
+    });
 
     controls.update();
 }
 
-function setupPostProcessing() {
-    // Bloom 在所有档位都保留：这套「香槟金辉光」是项目的整个视觉基调，
-    // 关掉之后画面会立刻发灰发平。它的开销主要跟分辨率走，
-    // 所以低配档是靠降 pixelRatio 和粒子数来省，而不是砍掉辉光。
-    const bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(window.innerWidth, window.innerHeight),
-        1.5, 0.4, 0.85
+function setupPostProcessing(theme) {
+    const size = new THREE.Vector2(window.innerWidth, window.innerHeight);
+
+    bloomPass = new UnrealBloomPass(
+        size,
+        theme.bloom.strength,
+        theme.bloom.radius,
+        theme.bloom.threshold
     );
-    bloomPass.threshold = 0.65;
-    bloomPass.strength = 0.5;
-    bloomPass.radius = 0.4;
+
+    const vignettePass = new ShaderPass(VignetteShader);
+    const outputPass = new OutputPass();
 
     composer = new EffectComposer(renderer);
     composer.addPass(new RenderPass(scene, camera));
     composer.addPass(bloomPass);
+    composer.addPass(vignettePass);
+    composer.addPass(outputPass);
+}
+
+/** 根据当前时间与 FOCUS 状态更新主题插值与灯光景深压暗。 */
+export function updateSceneLighting(elapsedSec, focusDimFactor = 1.0, loopDuration = 16) {
+    applyBlendedThemeToScene(STATE.prevTheme, STATE.theme, STATE.themeBlend, {
+        scene,
+        lights: sceneLights,
+        bloomPass,
+        materials: themeMaterials,
+    });
+
+    if (sceneLights.inner) {
+        const tauLoop = (Math.PI * 2) / Math.max(loopDuration, 1);
+        const pulse = 0.88 + 0.14 * Math.sin(elapsedSec * tauLoop * 5);
+        sceneLights.inner.intensity = sceneLights.inner.baseIntensity * pulse * focusDimFactor;
+    }
+    if (sceneLights.key) sceneLights.key.intensity *= focusDimFactor;
+    if (sceneLights.rim) sceneLights.rim.intensity *= focusDimFactor;
+    if (bloomPass) bloomPass.strength *= 0.45 + 0.55 * focusDimFactor;
+}
+
+export function setRendererSize(width, height, pixelRatio = null) {
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    if (pixelRatio !== null) {
+        renderer.setPixelRatio(pixelRatio);
+    }
+    renderer.setSize(width, height);
+    composer.setSize(width, height);
+    if (bloomPass) {
+        bloomPass.setSize(width, height);
+    }
 }
 
 function onResize() {
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    composer.setSize(window.innerWidth, window.innerHeight);
+    if (STATE.renderMode) return;
+    setRendererSize(
+        window.innerWidth,
+        window.innerHeight,
+        Math.min(window.devicePixelRatio || 1, CONFIG.render.pixelRatio)
+    );
 }

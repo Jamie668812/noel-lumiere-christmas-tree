@@ -1,61 +1,203 @@
 /**
- * 照片：加载、做成金框拍立得、沿树身螺旋排布。
+ * 真实拍立得相卡系统：
+ *  - 1:1.22 经典拍立得比例（暖米相纸纹 + 香槟金细边框 + 烫金背面 + 手写配文/日期）
+ *  - 兼容字符串与对象格式 manifest.json
+ *  - 支持聚焦后编辑配文并持久化到 localStorage
+ *  - 无外网时自动挂载 6 张手绘风圣诞明信片
  */
 import * as THREE from 'three';
-import { CONFIG } from './config.js';
-import { mainGroup } from './scene.js';
+import { CONFIG, STATE } from './config.js';
+import { mainGroup, themeMaterials } from './scene.js';
+import { getTheme } from './themes.js';
 import { Particle, particleSystem } from './particle.js';
-import { createPlaceholderTexture } from './utils.js';
+import {
+    CHRISTMAS_CARD_META,
+    createChristmasCardTexture,
+    createPaperTexture,
+    createPolaroidBackTexture,
+    createSnowflakeTexture,
+    mulberry32,
+} from './utils.js';
 
-/**
- * 黄金角。照片沿螺旋排布时只按高度算角度会退化：
- * 当照片数正好是 loops 的倍数（例如 3 张 / 3 圈），每张相差整圈，
- * 结果所有照片叠在同一条竖线上。叠加黄金角可以保证任意数量都均匀散开。
- */
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+const CAPTION_STORAGE_KEY = 'grand-luxury-tree:captions:v2';
 
 const photoMeshGroup = new THREE.Group();
 const textureLoader = new THREE.TextureLoader();
+textureLoader.setCrossOrigin('anonymous');
 
-// 框体几何/材质共享，每张照片只新建一个平面
-const FRAME_GEO = new THREE.BoxGeometry(1.4, 1.4, 0.05);
-const FRAME_MAT = new THREE.MeshStandardMaterial({
-    color: CONFIG.colors.champagneGold,
-    metalness: 1.0,
-    roughness: 0.1,
-});
-
+let sharedGeo = null;
+let sharedMat = null;
 let layoutQueued = false;
+const photoRecords = []; // { id, group, captionMesh, captionTex, caption, date }
+
+function ensureSharedResources() {
+    if (sharedGeo) return;
+    const theme = getTheme(STATE.theme);
+
+    sharedGeo = {
+        rim:     new THREE.BoxGeometry(1.42, 1.72, 0.036),
+        paper:   new THREE.PlaneGeometry(1.34, 1.64),
+        caption: new THREE.PlaneGeometry(1.18, 0.28),
+    };
+
+    const frameMat = new THREE.MeshStandardMaterial({
+        color: theme.materials.gold.color,
+        metalness: 0.88,
+        roughness: 0.30,
+        envMapIntensity: 0.85,
+    });
+    themeMaterials.photoFrame = frameMat;
+
+    sharedMat = {
+        frame: frameMat,
+        // 用柔和基础材质 + 0xbab2a4 压低峰值亮度，避免贴近镜头时触发 Bloom 泛白糊掉照片与手写配文
+        paper: new THREE.MeshBasicMaterial({
+            map: createPaperTexture(),
+            color: 0xbab2a4,
+        }),
+        back: new THREE.MeshBasicMaterial({
+            map: createPolaroidBackTexture(),
+            color: 0xbcb4a6,
+        }),
+    };
+}
 
 export function initPhotos() {
+    ensureSharedResources();
     mainGroup.add(photoMeshGroup);
 }
 
 export function photoCount() {
-    return photoMeshGroup.children.length;
+    return photoRecords.length;
 }
 
-/**
- * 启动时加载照片。
- *
- * 旧版本会盲扫 `./images/(1..200).jpg`，失败再试 `.png` —— 每次打开页面最多
- * 400 个 404，控制台和 Network 面板直接被刷满。现在改成读一个可选的
- * manifest.json：文件不存在就静默回退到示例图。
- */
-export async function loadInitialPhotos() {
-    const local = await readManifest();
+export function getPhotoRecords() {
+    return photoRecords;
+}
 
-    if (local.length) {
-        await Promise.all(local.map((name) => loadPhoto(`./images/${name}`)));
-    } else {
-        await Promise.all(CONFIG.preload.fallbackImages.map((url) => loadPhoto(url)));
+export function getPhotoGroupByIndex(idx) {
+    if (!photoRecords.length) return null;
+    const safe = ((idx % photoRecords.length) + photoRecords.length) % photoRecords.length;
+    return photoRecords[safe].group;
+}
+
+export function getPhotoRecordByGroup(group) {
+    return photoRecords.find((r) => r.group === group) || null;
+}
+
+export function getRaycasterTargets() {
+    return photoMeshGroup.children;
+}
+
+export function resolvePhotoGroupFromHit(object) {
+    let cur = object;
+    while (cur) {
+        if (cur.userData?.isPolaroid) return cur;
+        if (cur.userData?.photoGroup) return cur.userData.photoGroup;
+        cur = cur.parent;
+    }
+    return null;
+}
+
+function loadStoredCaptions() {
+    try {
+        const raw = localStorage.getItem(CAPTION_STORAGE_KEY);
+        return raw ? JSON.parse(raw) : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveStoredCaption(id, caption, date) {
+    try {
+        const map = loadStoredCaptions();
+        map[id] = { caption, date };
+        localStorage.setItem(CAPTION_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+        // ignore storage quota errors
+    }
+}
+
+function renderCaptionTexture(caption, date) {
+    const w = 512;
+    const h = 120;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#f6f1e7';
+    ctx.fillRect(0, 0, w, h);
+
+    // 主配文
+    ctx.fillStyle = '#2d241d';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '600 32px "LXGW WenKai", "PingFang SC", "Microsoft YaHei", serif';
+    const text = (caption || 'Winter Memories').slice(0, 22);
+    ctx.fillText(text, w / 2, 46);
+
+    // 底部日期
+    ctx.fillStyle = '#8b7760';
+    ctx.font = '500 20px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillText(date || '2026.12.25', w / 2, 92);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+}
+
+export function updatePhotoCaption(group, newCaption, newDate) {
+    const rec = getPhotoRecordByGroup(group);
+    if (!rec) return null;
+
+    rec.caption = newCaption.trim() || rec.caption;
+    rec.date = newDate.trim() || rec.date;
+
+    const nextTex = renderCaptionTexture(rec.caption, rec.date);
+    rec.captionMesh.material.map?.dispose?.();
+    rec.captionMesh.material.map = nextTex;
+    rec.captionMesh.material.needsUpdate = true;
+
+    saveStoredCaption(rec.id, rec.caption, rec.date);
+    return rec;
+}
+
+export async function loadInitialPhotos() {
+    const manifestEntries = await readManifest();
+
+    if (manifestEntries.length) {
+        await Promise.all(
+            manifestEntries.map((entry) =>
+                loadPhotoUrl(`./images/${entry.file}`, {
+                    id: `manifest:${entry.file}`,
+                    caption: entry.caption || cleanFilename(entry.file),
+                    date: entry.date || '2026.12.25',
+                })
+            )
+        );
+    } else if (CONFIG.preload.fallbackImages.length) {
+        await Promise.all(
+            CONFIG.preload.fallbackImages.map((url, idx) =>
+                loadPhotoUrl(url, {
+                    id: `fallback:${idx}`,
+                    caption: CHRISTMAS_CARD_META[idx % CHRISTMAS_CARD_META.length].caption,
+                    date: CHRISTMAS_CARD_META[idx % CHRISTMAS_CARD_META.length].date,
+                })
+            )
+        );
     }
 
-    // 一张都没加载成功（离线、或者外链图床挂了）就用本地生成的占位图兜底
+    // 离线 / 无配置时，默认挂载 6 张手绘圣诞主题明信片
     if (photoCount() === 0) {
-        console.info('[tree] 未加载到任何照片，已挂上占位图。把照片放进 ./images/ 并列进 manifest.json 即可替换。');
         for (let i = 0; i < CONFIG.photos.placeholderCount; i++) {
-            addPhotoToScene(createPlaceholderTexture(i));
+            const meta = CHRISTMAS_CARD_META[i % CHRISTMAS_CARD_META.length];
+            addPhotoToScene(createChristmasCardTexture(i), {
+                id: `christmas-card-${i}`,
+                caption: meta.caption,
+                date: meta.date,
+            });
         }
     }
 }
@@ -65,71 +207,135 @@ async function readManifest() {
         const res = await fetch(CONFIG.preload.manifest, { cache: 'no-cache' });
         if (!res.ok) return [];
         const list = await res.json();
-        return Array.isArray(list) ? list.filter((n) => typeof n === 'string') : [];
+        if (!Array.isArray(list)) return [];
+        return list
+            .map((item) => {
+                if (typeof item === 'string') return { file: item };
+                if (item && typeof item.file === 'string') return item;
+                return null;
+            })
+            .filter(Boolean);
     } catch {
-        // 没有 manifest 是完全正常的情况，不值得打扰用户
         return [];
     }
 }
 
-/** 加载一张图；无论成功失败都 resolve，这样调用方可以等「全部尝试完毕」。 */
-function loadPhoto(url) {
+function loadPhotoUrl(url, meta) {
     return new Promise((resolve) => {
         textureLoader.load(
             url,
             (texture) => {
                 texture.colorSpace = THREE.SRGBColorSpace;
-                addPhotoToScene(texture);
+                addPhotoToScene(texture, meta);
                 resolve(true);
             },
             undefined,
             () => {
-                console.warn(`[tree] 照片加载失败：${url}`);
+                console.warn(`[photos] 加载失败: ${url}`);
                 resolve(false);
             }
         );
     });
 }
 
-export function addPhotoToScene(texture) {
+function cleanFilename(name) {
+    return name
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_-]+/g, ' ')
+        .trim() || 'Christmas Memory';
+}
+
+export function addPhotoToScene(texture, meta = {}) {
     if (photoCount() >= CONFIG.photos.maxCount) {
         texture.dispose();
         return false;
     }
 
-    // 按原图比例缩放，长边固定 1.2，避免照片被拉变形
-    let width = 1.2;
-    let height = 1.2;
-    if (texture.image) {
+    ensureSharedResources();
+
+    const stored = loadStoredCaptions();
+    const id = meta.id || `photo-${photoRecords.length}`;
+    const saved = stored[id];
+    const caption = saved?.caption || meta.caption || 'Winter Memory';
+    const date = saved?.date || meta.date || '2026.12.25';
+
+    // 照片内容区域（1.16 x 1.16 框内保持原图比例裁切适配）
+    let imgW = 1.16;
+    let imgH = 1.16;
+    if (texture.image && texture.image.width && texture.image.height) {
         const aspect = texture.image.width / texture.image.height;
-        if (aspect > 1) height = width / aspect;
-        else width = height * aspect;
+        if (aspect > 1) imgH = imgW / aspect;
+        else imgW = imgH * aspect;
     }
 
-    const frame = new THREE.Mesh(FRAME_GEO, FRAME_MAT);
-    frame.scale.set(width / 1.2, height / 1.2, 1);
-
-    const photo = new THREE.Mesh(
-        new THREE.PlaneGeometry(width, height),
-        new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide })
-    );
-    photo.position.z = 0.04;
-
     const group = new THREE.Group();
-    group.add(frame, photo);
-    group.scale.setScalar(0.8);
+    const idx = photoRecords.length;
+    group.userData = { isPolaroid: true, photoIndex: idx };
+
+    // 香槟金底座框
+    const rimMesh = new THREE.Mesh(sharedGeo.rim, sharedMat.frame);
+    rimMesh.userData.photoGroup = group;
+
+    // 正面暖米相纸
+    const frontPaper = new THREE.Mesh(sharedGeo.paper, sharedMat.paper);
+    frontPaper.position.z = 0.021;
+    frontPaper.userData.photoGroup = group;
+
+    // 背面烫金封底
+    const backPaper = new THREE.Mesh(sharedGeo.paper, sharedMat.back);
+    backPaper.position.z = -0.021;
+    backPaper.rotation.y = Math.PI;
+    backPaper.userData.photoGroup = group;
+
+    // 照片本体（压低峰值白点至 0xc8c8c8，确保 ACES 下色彩饱和且零 Bloom 溢光）
+    const photoMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(imgW, imgH),
+        new THREE.MeshBasicMaterial({
+            map: texture,
+            color: 0xc8c8c8,
+            side: THREE.FrontSide,
+        })
+    );
+    photoMesh.position.set(0, 0.14, 0.025);
+    photoMesh.userData.photoGroup = group;
+
+    // 底部手写配文区（同步压低纸底亮度，保证黑墨手写字锐利可读）
+    const captionTex = renderCaptionTexture(caption, date);
+    const captionMesh = new THREE.Mesh(
+        sharedGeo.caption,
+        new THREE.MeshBasicMaterial({ map: captionTex, color: 0xbab2a4 })
+    );
+    captionMesh.position.set(0, -0.60, 0.025);
+    captionMesh.userData.photoGroup = group;
+
+    // 暖光背衬柔光圈（增强树上远景的记忆画廊存在感）
+    const haloSprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+            map: createSnowflakeTexture(true),
+            color: '#FFE0A3',
+            transparent: true,
+            opacity: 0.18,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+        })
+    );
+    haloSprite.position.set(0, 0, -0.06);
+    haloSprite.scale.set(2.3, 2.7, 1);
+
+    group.add(haloSprite, rimMesh, frontPaper, backPaper, photoMesh, captionMesh);
+    group.scale.setScalar(1.18);
 
     photoMeshGroup.add(group);
-    particleSystem.push(new Particle(group, 'PHOTO'));
 
+    const photoRand = mulberry32(CONFIG.seed + 900 + idx * 31);
+    const particle = new Particle(group, 'PHOTO', false, null, photoRand);
+    particleSystem.push(particle);
+
+    photoRecords.push({ id, group, captionMesh, caption, date });
     queueLayout();
     return true;
 }
 
-/**
- * 沿树的锥面把照片排成螺旋。
- * 每加一张就重排一次是 O(n²)，所以合并到下一个微任务里只跑一次。
- */
 function queueLayout() {
     if (layoutQueued) return;
     layoutQueued = true;
@@ -144,55 +350,79 @@ export function updatePhotoLayout() {
     if (!photos.length) return;
 
     const fullH = CONFIG.particles.treeHeight;
-    const h = fullH * 0.9;
+    const h = fullH * 0.86;
     const stepY = h / photos.length;
 
     photos.forEach((p, i) => {
         const y = -h / 2 + stepY * i + stepY / 2;
-        const normalizedH = (y + fullH / 2) / fullH;
+        const t = (y + fullH / 2) / fullH;
+        const tierPhase = (t * 6) % 1;
+        const tierFlare = 1.0 + 0.14 * (1.0 - tierPhase);
+        const r = Math.max(CONFIG.particles.treeRadius * (1.0 - t) * tierFlare, 1.5) + 3.0;
+        const angle = t * Math.PI * 2 * CONFIG.photos.loops + i * GOLDEN_ANGLE;
 
-        // 比树身半径再外扩 3，让照片浮在装饰物外面
-        const r = Math.max(CONFIG.particles.treeRadius * (1.0 - normalizedH), 1.0) + 3.0;
-        const angle = normalizedH * Math.PI * 2 * CONFIG.photos.loops + i * GOLDEN_ANGLE;
-
+        p.hNorm = t;
         p.posTree.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
+
+        // HEART 形态：环绕心形外圈浪漫轨道
+        const orbitA = (i / Math.max(1, photos.length)) * Math.PI * 2;
+        p.posHeart.set(
+            Math.cos(orbitA) * 14.5,
+            Math.sin(orbitA) * 10.5 + 2.0,
+            Math.sin(orbitA * 2) * 3.8
+        );
+
+        // SNOWFLAKE 形态：环绕六芒晶雪外圈
+        p.posSnowflake.set(
+            Math.cos(orbitA + Math.PI / 6) * 14.0,
+            Math.sin(orbitA + Math.PI / 6) * 11.5 + 1.6,
+            Math.cos(orbitA * 3) * 2.5
+        );
+
+        if (!p.fromPos || p.fromPos.lengthSq() === 0) {
+            p.fromPos.copy(p.posTree);
+            p.mesh.position.copy(p.posTree);
+        }
     });
 }
 
-export function handleImageUpload(event) {
+export function handleImageUpload(event, onLoaded) {
     const files = Array.from(event.target.files || []).filter((f) => f.type.startsWith('image/'));
-
-    // 必须在任何早退之前清空：否则用户选了一个筛完为空的文件夹（比如里面都是
-    // 浏览器报不出 MIME 的 .heic），再选同一个文件夹时 change 事件根本不会触发，
-    // 按钮看起来就像坏了。
     event.target.value = '';
-
     if (!files.length) return;
 
     const room = CONFIG.photos.maxCount - photoCount();
     if (room <= 0) {
-        console.warn(`[tree] 已达到 ${CONFIG.photos.maxCount} 张上限，忽略本次选择`);
+        console.warn(`[photos] 已达到 ${CONFIG.photos.maxCount} 张上限`);
         return;
     }
-    if (files.length > room) {
-        console.warn(`[tree] 选中 ${files.length} 张，只加载前 ${room} 张（上限 ${CONFIG.photos.maxCount}）`);
-    }
 
-    files.slice(0, room).forEach((file) => {
-        // 用 object URL 而不是 FileReader 的 base64：后者会把整张图以字符串
-        // 形式多留一份在内存里，选文件夹时很容易把内存吃满。
+    const slice = files.slice(0, room);
+    let done = 0;
+    slice.forEach((file) => {
         const url = URL.createObjectURL(file);
+        const d = file.lastModified ? new Date(file.lastModified) : new Date();
+        const dateStr = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+
         textureLoader.load(
             url,
             (texture) => {
                 texture.colorSpace = THREE.SRGBColorSpace;
-                addPhotoToScene(texture);
+                addPhotoToScene(texture, {
+                    id: `upload:${file.name}`,
+                    caption: cleanFilename(file.name),
+                    date: dateStr,
+                });
                 URL.revokeObjectURL(url);
+                done++;
+                if (done === slice.length) onLoaded?.(slice.length);
             },
             undefined,
             () => {
-                console.warn(`[tree] 无法读取 ${file.name}`);
+                console.warn(`[photos] 无法读取 ${file.name}`);
                 URL.revokeObjectURL(url);
+                done++;
+                if (done === slice.length) onLoaded?.(slice.length);
             }
         );
     });

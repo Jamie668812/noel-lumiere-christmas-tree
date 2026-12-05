@@ -1,5 +1,8 @@
 [
-  "photo-01.jpg",
-  "photo-02.jpg",
-  "photo-03.png"
+  {
+    "file": "photo-01.jpg",
+    "caption": "雪夜里的第一杯热可可",
+    "date": "2026.12.24"
+  },
+  "photo-02.jpg"
 ]

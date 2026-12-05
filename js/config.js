@@ -1,99 +1,121 @@
 /**
- * 全局配置与运行时状态。
- * 想调效果基本只改这一个文件就够了。
+ * 全局配置与运行时状态（v3.0 多形态雕塑 + 许愿贺卡 + 内置点唱机）。
  */
-
 export const CONFIG = {
-    colors: {
-        bg: 0x050d1a,            // 深邃午夜蓝
-        fog: 0x050d1a,
-        champagneGold: 0xffd966,
-        deepGreen: 0x03180a,
-        accentRed: 0x990000,
-    },
+    seed: 20261225,
 
-    /**
-     * 粒子数量按设备能力分档。
-     * 全部装饰物 + 金尘都走 InstancedMesh，所以数量再大也只有个位数 draw call，
-     * 真正的瓶颈是每帧要在 JS 里合成多少个矩阵 —— 手机上降档就是降这个。
-     */
     quality: {
-        high:   { count: 1500, dustCount: 2000, snowCount: 1000, pixelRatio: 2 },
-        medium: { count: 1000, dustCount: 1200, snowCount: 600,  pixelRatio: 1.5 },
-        low:    { count: 700,  dustCount: 700,  snowCount: 400,  pixelRatio: 1 },
+        high:   { count: 1600, dustCount: 1800, snowFarCount: 900, snowNearCount: 180, garlandCount: 220, pixelRatio: 2 },
+        medium: { count: 1050, dustCount: 1100, snowFarCount: 550, snowNearCount: 110, garlandCount: 160, pixelRatio: 1.5 },
+        low:    { count: 700,  dustCount: 650,  snowFarCount: 350, snowNearCount: 70,  garlandCount: 110, pixelRatio: 1 },
     },
 
     particles: {
-        // count / dustCount / snowCount 由 applyQuality() 在启动时按设备填入
         treeHeight: 24,
-        treeRadius: 8,
+        treeRadius: 8.4,
     },
 
     render: {
-        // pixelRatio 同样由 applyQuality() 填入
+        pixelRatio: 2,
     },
 
     camera: {
-        z: 50,
-        minDistance: 15,
+        fov: 38,
+        z: 59,
+        targetY: 2.1,
+        minDistance: 16,
         maxDistance: 120,
     },
 
     photos: {
-        maxCount: 120,           // 上限，防止选中一个上千张的文件夹后显存爆掉
-        loops: 3,                // 照片沿树身螺旋绕几圈
-        placeholderCount: 5,     // 一张照片都加载不到时挂几张占位图
+        maxCount: 120,
+        loops: 3.2,
+        placeholderCount: 6,
     },
 
     preload: {
-        /**
-         * 把照片放进 ./images/，再建一个 images/manifest.json 列出文件名即可自动加载。
-         * 参考 images/manifest.example.json。没有这个文件就静默跳过 —— 不会产生 404 刷屏。
-         */
         manifest: './images/manifest.json',
-
-        // 没有任何本地照片时的兜底示例图（来自 Unsplash）
-        fallbackImages: [
-            'https://images.unsplash.com/photo-1543589077-47d81606c1bf?q=80&w=600',
-            'https://images.unsplash.com/photo-1576919228236-a097c32a5cd4?q=80&w=600',
-            'https://images.unsplash.com/photo-1512389142860-9c449e58a543?q=80&w=600',
-        ],
+        fallbackImages: [],
     },
 
     gestures: {
-        fistExtensionRatio: 1.5,   // 低于此值判定为握拳
-        openExtensionRatio: 1.7,   // 高于此值判定为张开
-        pinchRatio: 0.35,          // 低于此值判定为捏合
-        minHandSize: 0.02,         // 手太小（太远）时忽略，避免抖动
+        fistEnterRatio: 1.45,
+        fistExitRatio: 1.62,
+        openEnterRatio: 1.78,
+        openExitRatio: 1.60,
+        pinchRatio: 0.34,
+        minHandSize: 0.035,
+        holdMs: 180,
+        peaceHoldMs: 400,
+        cooldownMs: 450,
+        peaceCooldownMs: 1200,
+        waveVelocityThreshold: 1.35,
+        waveCooldownMs: 550,
+        deadzone: 0.025,
     },
+
+    introDuration: 3.0,
+    themeTransitionDuration: 0.75,
 };
 
-/** 运行时状态，模块之间共享读写。 */
+export const SHAPE_MODES = ['TREE', 'HEART', 'SNOWFLAKE', 'SCATTER'];
+
 export const STATE = {
-    mode: 'TREE',                  // TREE | SCATTER | FOCUS
+    mode: 'TREE',                  // TREE | HEART | SNOWFLAKE | SCATTER | FOCUS
+    prevMode: 'TREE',
+    lastShapeMode: 'TREE',
+
+    theme: 'noel-gold',            // 默认经典暖金圣诞
+    prevTheme: 'noel-gold',
+    themeBlend: 1,
+
     focusTarget: null,
-    hand: { detected: false, x: 0, y: 0 },
+    focusedPhotoIndex: -1,
+    hoveredPhotoGroup: null,
+
+    hand: {
+        detected: false,
+        x: 0,
+        y: 0,
+        gesture: 'NONE',
+        progress: 0,
+    },
+
     rotation: { x: 0, y: 0 },
-    userControllingCamera: false,  // 鼠标拖拽期间暂停自转
+    userControllingCamera: false,
+
+    cameraEnabled: false,
+    cameraStatus: 'idle',          // idle | loading | ready | error
+    cameraDelegate: null,          // GPU | CPU | null
+
+    audioMuted: true,
+    audioStarted: false,
+    audioTrackIndex: 0,
+
+    tourMode: false,
+    introElapsed: 0,
+    introDone: false,
+
+    wishWaveElapsed: -1,           // >= 0 时触发树身自顶向下金色光浪
+
+    greeting: {
+        active: false,
+        to: '',
+        msg: '',
+        from: '',
+    },
+
+    renderMode: false,
+    elapsed: 0,
 };
 
-/**
- * 按设备能力挑一档画质，并把结果写回 CONFIG.particles。
- *
- * 判断依据有意保守：手机上跑满 1500 个装饰物 + 2000 粒金尘 + Bloom 会直接掉到
- * 十几帧，宁可少一点也要保证顺滑 —— 卡顿比粒子少更劝退。
- * 想强制某一档可以加 URL 参数：?quality=high|medium|low
- */
 export function applyQuality() {
     const forced = new URLSearchParams(location.search).get('quality');
-    // 必须用 hasOwnProperty：CONFIG.quality 是普通对象字面量，?quality=toString
-    // 之类会顺着原型链取到函数，通过真值判断后解构出一堆 undefined，
-    // 最终 setPixelRatio(NaN) 把画布尺寸变成 0，用户看到的是一片空白。
     const valid = forced !== null && Object.prototype.hasOwnProperty.call(CONFIG.quality, forced);
     const tier = valid ? forced : detectTier();
 
-    const { count, dustCount, snowCount, pixelRatio } = CONFIG.quality[tier];
-    Object.assign(CONFIG.particles, { count, dustCount, snowCount });
+    const { count, dustCount, snowFarCount, snowNearCount, garlandCount, pixelRatio } = CONFIG.quality[tier];
+    Object.assign(CONFIG.particles, { count, dustCount, snowFarCount, snowNearCount, garlandCount });
     Object.assign(CONFIG.render, { pixelRatio });
     CONFIG.activeQuality = tier;
 
@@ -101,7 +123,6 @@ export function applyQuality() {
 }
 
 function detectTier() {
-    // 粗略指针 = 触摸屏，基本等同于手机 / 平板
     const isTouch = window.matchMedia?.('(pointer: coarse)').matches;
     const cores = navigator.hardwareConcurrency || 4;
     const narrow = Math.min(window.innerWidth, window.innerHeight) < 500;
